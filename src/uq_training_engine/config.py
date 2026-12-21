@@ -22,11 +22,11 @@ class Config:
     :ivar output_dir: Base directory for checkpoints and calibration output (string path).
 
     Example::
-        In: Config(model_name="vit_base_patch14_dinov2.lvd142m", images_root="/data/img", output_dir="/out")
+        In: Config(model_name="vit_base_patch14_reg4_dinov2.lvd142m", images_root="/data/img", output_dir="/out")
         Out: Config instance with defaults for lr, epochs, batch_size, etc.
     """
 
-    model_name: str = "vit_base_patch14_dinov2.lvd142m"
+    model_name: str = "vit_base_patch14_reg4_dinov2.lvd142m"
     image_size: int = 294
     batch_size: int = 32
     lr_backbone: float = 2e-6
