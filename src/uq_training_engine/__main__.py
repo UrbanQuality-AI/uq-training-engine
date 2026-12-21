@@ -5,7 +5,9 @@ CLI entry: `python -m uq_training_engine train ...` or `... optuna ...`.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
 from pathlib import Path
 
 import optuna
@@ -62,21 +64,49 @@ def _load_pairs_csv(path: Path) -> pd.DataFrame:
     return df
 
 
-def _build_ts_maps(votes_df: pd.DataFrame) -> dict[str, dict[str, float]]:
+def _build_ts_maps(
+    votes_csv: Path | None = None,
+    ts_json: Path | None = None,
+) -> dict[str, dict[str, float]]:
     """
-    Fit one TrueSkill rating map per study question (category) from votes.
+    Load precomputed TrueSkill rating maps from JSON when provided;
+    otherwise fit them from the pairwise votes CSV.
 
-    Uses the module-level ``CATEGORIES`` tuple and ``fit_trueskill_large`` on each slice.
-
-    :param votes_df: Pairwise votes CSV (same schema as train/val pairs).
+    :param votes_csv: Optional pairwise votes CSV (same schema as train/val pairs).
+    :param ts_json: Optional JSON mapping ``category_name -> {image_id_stem: trueskill_mu}``.
     :return: Mapping ``category_name -> {image_id_stem: trueskill_mu}``.
 
     Example::
-        In: _build_ts_maps(votes_df)
+        In: _build_ts_maps(votes_csv=Path("data/votes.csv"))
+        Out: {"safer": {"img123": 24.5, ...}, "wealthier": {...}, ...}
+    """
+    if ts_json is not None:
+        logger.info("Loading precomputed TrueSkill maps from %s", ts_json)
+        with open(ts_json, encoding="utf-8") as f:
+            return json.load(f)
+
+    if votes_csv is None:
+        raise ValueError("Either --trueskill-json or --votes-csv must be provided.")
+
+    votes_df = _load_pairs_csv(votes_csv)
+    logger.info("Loaded votes rows: %d", len(votes_df))
+    # One independent TS fit per category (only rows with that study_question).
+    return {cat: fit_trueskill_large(votes_df[votes_df["study_question"] == cat]) for cat in CATEGORIES}
+
+
+def _fit_ts_maps_from_df(df: pd.DataFrame) -> dict[str, dict[str, float]]:
+    """
+    Fit per-category TrueSkill maps from a pairwise pairs DataFrame.
+
+    :param df: Pairwise DataFrame with ``study_question``, ``left``, ``right``, ``choice``.
+    :return: Mapping ``category_name -> {image_id_stem: trueskill_mu}``.
+
+    Example::
+        In: _fit_ts_maps_from_df(train_df)
         Out: {"safer": {"img123": 24.5, ...}, "wealthier": {...}, ...}
     """
     # One independent TS fit per category (only rows with that study_question).
-    return {cat: fit_trueskill_large(votes_df[votes_df["study_question"] == cat]) for cat in CATEGORIES}
+    return {cat: fit_trueskill_large(df[df["study_question"] == cat]) for cat in CATEGORIES}
 
 
 def _add_data_args(p: argparse.ArgumentParser) -> None:
@@ -90,15 +120,21 @@ def _add_data_args(p: argparse.ArgumentParser) -> None:
 
     Example::
         In: p = argparse.ArgumentParser(); _add_data_args(p)
-        Out: parser now accepts --train-csv, --val-csv, --votes-csv, ...
+        Out: parser now accepts --train-csv, --val-csv, --votes-csv, --trueskill-json, ...
     """
     p.add_argument("--train-csv", type=Path, required=True, help="Train pairs CSV.")
     p.add_argument("--val-csv", type=Path, required=True, help="Validation pairs CSV.")
     p.add_argument(
         "--votes-csv",
         type=Path,
-        required=True,
-        help="CSV used to fit global TrueSkill maps (e.g. votes_clean2.csv).",
+        default=None,
+        help="Optional CSV used to fit global TrueSkill maps for validation diagnostics.",
+    )
+    p.add_argument(
+        "--trueskill-json",
+        type=Path,
+        default=None,
+        help="Optional precomputed TrueSkill maps JSON for validation diagnostics.",
     )
     p.add_argument("--images-root", type=Path, required=True, help="Root folder for images.")
     p.add_argument(
@@ -137,10 +173,17 @@ def _cmd_train(ns: argparse.Namespace) -> int:
     """
     train_df = _load_pairs_csv(ns.train_csv)
     val_df = _load_pairs_csv(ns.val_csv)
-    votes_df = _load_pairs_csv(ns.votes_csv)
-    logger.info("Loaded rows: train=%d val=%d votes=%d", len(train_df), len(val_df), len(votes_df))
+    logger.info("Loaded rows: train=%d val=%d", len(train_df), len(val_df))
 
-    ts_maps = _build_ts_maps(votes_df)
+    # Train aux targets: TrueSkill from train_df only (no val leakage).
+    ts_maps = _fit_ts_maps_from_df(train_df)
+    # Val diagnostics: global ranking from --trueskill-json/--votes-csv when provided,
+    # otherwise TrueSkill fitted on val_df alone.
+    if ns.trueskill_json is not None or ns.votes_csv is not None:
+        val_ts_maps = _build_ts_maps(votes_csv=ns.votes_csv, ts_json=ns.trueskill_json)
+    else:
+        val_ts_maps = _fit_ts_maps_from_df(val_df)
+
     device = _resolve_device(ns.device)
     cfg = Config(
         model_name=ns.model_name,
@@ -159,7 +202,7 @@ def _cmd_train(ns: argparse.Namespace) -> int:
         output_dir=str(ns.output_dir.resolve()),
     )
     set_seed(cfg.seed)
-    run_training(cfg, train_df, val_df, ts_maps, device)
+    run_training(cfg, train_df, val_df, ts_maps, device, val_ts_maps=val_ts_maps)
     return 0
 
 
@@ -179,10 +222,17 @@ def _cmd_optuna(ns: argparse.Namespace) -> int:
         return 2
     train_df = _load_pairs_csv(ns.train_csv)
     val_df = _load_pairs_csv(ns.val_csv)
-    votes_df = _load_pairs_csv(ns.votes_csv)
-    logger.info("Loaded rows: train=%d val=%d votes=%d", len(train_df), len(val_df), len(votes_df))
+    logger.info("Loaded rows: train=%d val=%d", len(train_df), len(val_df))
 
-    ts_maps = _build_ts_maps(votes_df)
+    # Train aux targets: TrueSkill from train_df only (no val leakage).
+    ts_maps = _fit_ts_maps_from_df(train_df)
+    # Val diagnostics: global ranking from --trueskill-json/--votes-csv when provided,
+    # otherwise TrueSkill fitted on val_df alone.
+    if ns.trueskill_json is not None or ns.votes_csv is not None:
+        val_ts_maps = _build_ts_maps(votes_csv=ns.votes_csv, ts_json=ns.trueskill_json)
+    else:
+        val_ts_maps = _fit_ts_maps_from_df(val_df)
+
     device = _resolve_device(ns.device)
     base_cfg = Config(
         model_name=ns.model_name,
@@ -195,9 +245,16 @@ def _cmd_optuna(ns: argparse.Namespace) -> int:
     sampler = optuna.samplers.TPESampler(seed=ns.seed)
     # Persistent storage resumes studies; default is in-memory only (lost after exit).
     if ns.storage:
+        storage: str | optuna.storages.BaseStorage = ns.storage
+        if ns.storage.startswith("sqlite"):
+            # Longer SQLite timeout reduces "database is locked" under concurrent access.
+            storage = optuna.storages.RDBStorage(
+                url=ns.storage,
+                engine_kwargs={"connect_args": {"timeout": 30}},
+            )
         study = optuna.create_study(
             study_name=ns.study_name or "uq_training_engine",
-            storage=ns.storage,
+            storage=storage,
             direction="maximize",
             sampler=sampler,
             load_if_exists=ns.load_if_exists,
@@ -207,11 +264,31 @@ def _cmd_optuna(ns: argparse.Namespace) -> int:
 
     # Run n_trials independent trainings; each trial suggests lr_* and lambda_bt then calls objective.
     study.optimize(
-        lambda trial: objective(trial, train_df, val_df, ts_maps, device, base_cfg),
+        lambda trial: objective(trial, train_df, val_df, ts_maps, device, base_cfg, val_ts_maps=val_ts_maps),
         n_trials=ns.n_trials,
         callbacks=[optuna_logging_callback],
     )
     logger.info("Optuna finished. Best value: %s | params: %s", study.best_value, study.best_params)
+
+    # Write via temp files so an interrupted run does not leave a partial CSV/JSON.
+    trials_df = study.trials_dataframe()
+    trials_tmp = ns.output_dir / f".optuna_trials.{os.getpid()}.tmp"
+    trials_df.to_csv(trials_tmp, index=False)
+    trials_tmp.replace(ns.output_dir / "optuna_trials.csv")
+
+    best_summary = {
+        "best_trial_number": study.best_trial.number,
+        "best_value": study.best_value,
+        "best_params": study.best_params,
+        "n_trials_total": len(study.trials),
+        "n_trials_complete": sum(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials),
+        "n_trials_pruned": sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials),
+    }
+    best_tmp = ns.output_dir / f".best_params.{os.getpid()}.tmp"
+    with open(best_tmp, "w", encoding="utf-8") as f:
+        json.dump(best_summary, f, indent=4)
+    best_tmp.replace(ns.output_dir / "best_params.json")
+
     return 0
 
 
@@ -282,13 +359,19 @@ def main(argv: list[str] | None = None) -> int:
     """
     args = build_parser().parse_args(argv)
     configure_logging(level=getattr(logging, args.log_level))
-    # Fail fast: require train/val/votes CSVs and images root; exit on first missing path.
-    for label, path in (
+
+    # Fail fast: require train/val CSVs and images root; optional TrueSkill sources only if provided.
+    required_paths = [
         ("--train-csv", args.train_csv),
         ("--val-csv", args.val_csv),
-        ("--votes-csv", args.votes_csv),
         ("--images-root", args.images_root),
-    ):
+    ]
+    if args.trueskill_json is not None:
+        required_paths.append(("--trueskill-json", args.trueskill_json))
+    if args.votes_csv is not None:
+        required_paths.append(("--votes-csv", args.votes_csv))
+
+    for label, path in required_paths:
         if not path.exists():
             logger.error("%s does not exist: %s", label, path)
             return 2
